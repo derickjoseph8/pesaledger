@@ -1,0 +1,301 @@
+// PesaLedger — payments + double-entry ledger data model.
+//
+// Design notes:
+//  * All monetary amounts are stored as integer minor units (cents) — never floats.
+//  * The ledger is strict double-entry: every AccountTransfer's child AccountLedgerEntry
+//    rows MUST net to zero. That invariant is enforced in LedgerService inside a
+//    Serializable transaction, not just trusted at the application edge.
+//  * Idempotency is durable: ProcessedWebhook gives a unique constraint that survives a
+//    Redis flush, so a replayed SasaPay IPN can never double-post to the ledger.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── Tenancy / topology ───────────────────────────
+
+model Partner {
+  id        String   @id @default(cuid())
+  code      String   @unique // ISP partner short code
+  name      String
+  createdAt DateTime @default(now())
+
+  bngs        Bng[]
+  plans       Plan[]
+  subscribers Subscriber[]
+  splitRules  RevenueSplitRule[]
+
+  @@map("partners")
+}
+
+/// Broadband Network Gateway — revenue is split per-partner AND per-BNG.
+model Bng {
+  id        String  @id @default(cuid())
+  partnerId String
+  code      String  @unique
+  name      String
+  partner   Partner @relation(fields: [partnerId], references: [id])
+
+  subscribers Subscriber[]
+  splitRules  RevenueSplitRule[]
+
+  @@index([partnerId])
+  @@map("bngs")
+}
+
+// ─────────────────────────── Catalogue ───────────────────────────
+
+model Plan {
+  id            String  @id @default(cuid())
+  partnerId     String
+  name          String
+  priceCents    Int
+  currency      String  @default("KES")
+  cycleDays     Int     @default(30)
+  radiusProfile String // FreeRADIUS group / rate-limit profile applied on activation
+  active        Boolean @default(true)
+  partner       Partner @relation(fields: [partnerId], references: [id])
+
+  subscriptions Subscription[]
+  splitRules    RevenueSplitRule[]
+
+  @@index([partnerId])
+  @@map("plans")
+}
+
+// ─────────────────────────── Subscribers & billing ───────────────────────────
+
+enum SubscriberStatus {
+  PENDING
+  ACTIVE
+  GRACE
+  SUSPENDED
+}
+
+model Subscriber {
+  id            String           @id @default(cuid())
+  partnerId     String
+  bngId         String
+  accountNo     String           @unique
+  msisdn        String // E.164, used as the SasaPay payer + payment correlation key
+  radiusUser    String           @unique
+  status        SubscriberStatus @default(PENDING)
+  createdAt     DateTime         @default(now())
+
+  partner       Partner          @relation(fields: [partnerId], references: [id])
+  bng           Bng              @relation(fields: [bngId], references: [id])
+  subscriptions Subscription[]
+  payments      Payment[]
+
+  @@index([partnerId])
+  @@index([msisdn])
+  @@map("subscribers")
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  GRACE
+  SUSPENDED
+  CANCELLED
+}
+
+model Subscription {
+  id           String             @id @default(cuid())
+  subscriberId String
+  planId       String
+  status       SubscriptionStatus @default(SUSPENDED)
+  startedAt    DateTime           @default(now())
+
+  subscriber   Subscriber    @relation(fields: [subscriberId], references: [id])
+  plan         Plan          @relation(fields: [planId], references: [id])
+  cycles       BillingCycle[]
+
+  @@index([subscriberId])
+  @@map("subscriptions")
+}
+
+enum CycleStatus {
+  OPEN // current period, awaiting payment
+  PAID
+  OVERDUE
+  GRACE
+  CLOSED
+}
+
+model BillingCycle {
+  id             String      @id @default(cuid())
+  subscriptionId String
+  periodStart    DateTime
+  periodEnd      DateTime
+  dueAt          DateTime
+  amountCents    Int
+  currency       String      @default("KES")
+  status         CycleStatus @default(OPEN)
+
+  subscription Subscription @relation(fields: [subscriptionId], references: [id])
+  payments     Payment[]
+
+  @@index([subscriptionId])
+  @@index([status, dueAt])
+  @@map("billing_cycles")
+}
+
+// ─────────────────────────── Payments ───────────────────────────
+
+enum PaymentStatus {
+  INITIATED // STK push sent, awaiting callback
+  PENDING
+  COMPLETED
+  FAILED
+  REVERSED
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  subscriberId      String
+  billingCycleId    String?
+  amountCents       Int
+  currency          String        @default("KES")
+  provider          String        @default("sasapay")
+  msisdn            String
+  status            PaymentStatus  @default(INITIATED)
+  // Provider correlation handles: we initiate with a merchantRequestId we own,
+  // SasaPay returns a checkoutRequestId, the IPN carries a providerReceipt.
+  merchantRequestId String        @unique
+  checkoutRequestId String?
+  providerReceipt   String?
+  failureReason     String?
+  rawCallback       Json?
+  createdAt         DateTime      @default(now())
+  completedAt       DateTime?
+
+  subscriber   Subscriber    @relation(fields: [subscriberId], references: [id])
+  billingCycle BillingCycle? @relation(fields: [billingCycleId], references: [id])
+  transfers    AccountTransfer[]
+  splits       AccountRevenueSplit[]
+
+  @@index([subscriberId])
+  @@index([status])
+  @@index([checkoutRequestId])
+  @@map("payments")
+}
+
+// ─────────────────────────── Double-entry ledger ───────────────────────────
+
+enum AccountType {
+  ASSET // e.g. SasaPay settlement clearing account
+  LIABILITY // subscriber prepaid balance, partner payable
+  REVENUE // recognised revenue
+  EXPENSE // gateway fees
+}
+
+model Account {
+  id        String      @id @default(cuid())
+  code      String      @unique // e.g. CASH:SASAPAY, PAYABLE:PARTNER:<id>, REVENUE:BANDWIDTH
+  name      String
+  type      AccountType
+  ownerType String? // "partner" | "bng" | "platform"
+  ownerId   String?
+  currency  String      @default("KES")
+  createdAt DateTime    @default(now())
+
+  entries AccountLedgerEntry[]
+
+  @@index([ownerType, ownerId])
+  @@map("accounts")
+}
+
+/// A transfer groups the balanced set of debit/credit entries posted atomically.
+model AccountTransfer {
+  id          String   @id @default(cuid())
+  reference   String   @unique // dedupe key, e.g. "payment:<id>:settlement"
+  description String
+  paymentId   String?
+  createdAt   DateTime @default(now())
+
+  payment Payment?             @relation(fields: [paymentId], references: [id])
+  entries AccountLedgerEntry[]
+
+  @@index([paymentId])
+  @@map("account_transfers")
+}
+
+enum Direction {
+  DEBIT
+  CREDIT
+}
+
+model AccountLedgerEntry {
+  id          String    @id @default(cuid())
+  transferId  String
+  accountId   String
+  direction   Direction
+  amountCents Int // always positive; sign is carried by `direction`
+  currency    String    @default("KES")
+  createdAt   DateTime  @default(now())
+
+  transfer AccountTransfer @relation(fields: [transferId], references: [id])
+  account  Account         @relation(fields: [accountId], references: [id])
+
+  @@index([accountId])
+  @@index([transferId])
+  @@map("account_ledger_entries")
+}
+
+/// Materialised record of how one payment's revenue was split (per-partner/BNG/plan).
+model AccountRevenueSplit {
+  id             String   @id @default(cuid())
+  paymentId      String
+  beneficiaryAcc String
+  partnerId      String?
+  bngId          String?
+  planId         String?
+  percentageBps  Int // basis points, 10000 = 100%
+  amountCents    Int
+  createdAt      DateTime @default(now())
+
+  payment Payment @relation(fields: [paymentId], references: [id])
+
+  @@index([paymentId])
+  @@map("account_revenue_splits")
+}
+
+/// Ordered, prioritised split configuration. Most specific match wins.
+model RevenueSplitRule {
+  id             String   @id @default(cuid())
+  partnerId      String?
+  bngId          String?
+  planId         String?
+  beneficiaryAcc String // Account.code
+  percentageBps  Int
+  priority       Int      @default(0)
+  active         Boolean  @default(true)
+
+  partner Partner? @relation(fields: [partnerId], references: [id])
+  bng     Bng?     @relation(fields: [bngId], references: [id])
+  plan    Plan?    @relation(fields: [planId], references: [id])
+
+  @@index([partnerId, bngId, planId])
+  @@map("revenue_split_rules")
+}
+
+// ─────────────────────────── Durable idempotency ───────────────────────────
+
+/// Survives a Redis flush: the unique (provider, eventId) guarantees an IPN is
+/// processed at most once even under concurrent delivery + retries.
+model ProcessedWebhook {
+  id          String   @id @default(cuid())
+  provider    String
+  eventId     String
+  payloadHash String
+  result      String // "applied" | "duplicate" | "ignored"
+  processedAt DateTime @default(now())
+
+  @@unique([provider, eventId])
+  @@map("processed_webhooks")
+}
