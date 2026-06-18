@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { EVENT_BUS, EventBus, EventTypes, Topics, DomainEvent } from '../common/events/event-bus';
+import { RadiusService } from './radius.service';
 
 interface PaymentCompletedPayload {
   paymentId: string;
@@ -15,9 +16,9 @@ interface PaymentCompletedPayload {
  * get called inline by PaymentsService), so payment confirmation and network activation
  * are decoupled and independently retryable.
  *
- * Activation = flip the subscriber to ACTIVE and push the plan's RADIUS profile to the
- * NAS (FreeRADIUS). Provisioning is modelled here; the radiusUser + radiusProfile are
- * the attributes a real CoA / rlm_rest push would carry.
+ * Activation = flip the subscriber to ACTIVE and write the FreeRADIUS login (radcheck +
+ * radusergroup) so the PPPoE session authenticates against the plan's group. The actual
+ * rlm_sql writes live in RadiusService.
  */
 @Injectable()
 export class ProvisioningService implements OnModuleInit {
@@ -25,6 +26,7 @@ export class ProvisioningService implements OnModuleInit {
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly radius: RadiusService,
     @Inject(EVENT_BUS) private readonly bus: EventBus,
   ) {}
 
@@ -53,7 +55,7 @@ export class ProvisioningService implements OnModuleInit {
         : []),
     ]);
 
-    await this.pushRadiusProfile(subscriber.radiusUser, profile);
+    await this.radius.provisionUser(subscriber.radiusUser, subscriber.pppoePassword, profile);
 
     await this.bus.emit({
       topic: Topics.Provisioning,
@@ -61,16 +63,6 @@ export class ProvisioningService implements OnModuleInit {
       type: EventTypes.SubscriberActivated,
       payload: { subscriberId: subscriber.id, radiusUser: subscriber.radiusUser, profile },
     });
-    this.logger.log(`subscriber ${subscriber.accountNo} ACTIVE — RADIUS profile '${profile}' applied`);
-  }
-
-  /**
-   * Apply the rate-limit/plan profile to the NAS. In production this is an rlm_rest write
-   * + a RADIUS CoA (Change-of-Authorization) so an already-online session picks up the
-   * new plan without reconnecting. Modelled here as the provisioning boundary.
-   */
-  private async pushRadiusProfile(radiusUser: string, profile: string): Promise<void> {
-    this.logger.debug(`RADIUS: set ${radiusUser} → group '${profile}', sending CoA`);
-    // await this.radius.upsertUser(radiusUser, profile); await this.radius.coa(radiusUser);
+    this.logger.log(`subscriber ${subscriber.accountNo} ACTIVE — RADIUS login written, group '${profile}'`);
   }
 }

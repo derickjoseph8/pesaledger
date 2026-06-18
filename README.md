@@ -48,12 +48,20 @@ POST /payments/ipn/sasapay  ◀────────────────�
    4. LedgerService.post(settlement)        DEBIT CASH / CREDIT REVENUE  (Serializable)
    5. RevenueSplitService → LedgerService   DEBIT REVENUE / CREDIT PARTNER PAYABLE
    6. Payment→COMPLETED, BillingCycle→PAID
-   7. emit payment.completed  ──▶ ProvisioningService: Subscriber→ACTIVE + RADIUS profile
+   7. emit payment.completed  ──▶ ProvisioningService: Subscriber→ACTIVE + RADIUS login
+                                   └─ RadiusService writes radcheck + radusergroup (rlm_sql)
 ```
 
 Payments never reaches into provisioning directly — it emits `payment.completed` and the
 completion handler reacts. Confirmation and activation are decoupled and independently
 retryable. That boundary is the whole point.
+
+**Activation lands on the network.** The completion handler writes the canonical FreeRADIUS
+`rlm_sql` tables (`radcheck` for the PPPoE password, `radusergroup` for plan-group
+membership; the plan's rate limit lives once on `radgroupreply`), so a real FreeRADIUS can
+authenticate the subscriber straight off this database. Mid-cycle plan changes swap the
+group and fire a CoA; non-payment rejects at AUTHORISE and drops the live session
+(RFC 5176). The NAS packet I/O is the one clearly-marked boundary — everything up to it is real.
 
 ---
 
@@ -66,6 +74,7 @@ retryable. That boundary is the whole point.
 | Webhook idempotency + signature verification | `common/crypto/signature.ts`, `ProcessedWebhook`, `IdempotencyService` |
 | Revenue split engine (per-partner / per-BNG / per-plan) | `ledger/revenue-split.service.ts` |
 | Payment completion → subscriber activation handler | `provisioning/provisioning.service.ts` |
+| FreeRADIUS provisioning (PPPoE creds, plan attributes, CoA) | `provisioning/radius.service.ts`, `radcheck`/`radusergroup`/`radgroupreply` in `prisma/schema.prisma` |
 | Double-entry ledger (AccountTransfer / Entry / RevenueSplit) | `ledger/ledger.service.ts`, `prisma/schema.prisma` |
 | PostgreSQL financial schema, transaction isolation, migrations | `prisma/schema.prisma`, Serializable in `LedgerService.post` |
 | Billing cycle lifecycle, automated renewal cron, grace period | `billing/billing.service.ts`, `billing/renewal.cron.ts` |

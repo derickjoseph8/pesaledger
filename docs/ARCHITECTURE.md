@@ -16,7 +16,7 @@ src/
 │   └── circuit-breaker/   CLOSED → OPEN → HALF_OPEN breaker for outbound providers
 ├── ledger/                double-entry posting + revenue split  ← the core invariant
 ├── payments/              SasaPay client, collection initiation, IPN handler
-├── provisioning/          payment.completed → subscriber ACTIVE + RADIUS profile
+├── provisioning/          payment.completed → subscriber ACTIVE + FreeRADIUS rlm_sql write
 ├── billing/               cycle lifecycle, renewal cron, grace → suspend
 └── reconciliation/        gateway ↔ ledger drift report
 ```
@@ -76,8 +76,13 @@ the balance?) stays on the REST layer — putting it on the bus would be the wro
 ## What's modelled vs built
 
 Built and exercised: the payments pipeline, ledger, split engine, billing lifecycle,
-reconciliation, event bus (both transports), idempotency, signature verification.
+reconciliation, event bus (both transports), idempotency, signature verification, and the
+FreeRADIUS provisioning writes (`RadiusService` populates the real `rlm_sql` tables —
+`radcheck`, `radusergroup`, `radgroupreply` — so a live FreeRADIUS authenticates a PPPoE
+subscriber off this DB with no translation layer).
 
-Modelled at the boundary (clearly marked in code): the actual FreeRADIUS `rlm_rest` write
-+ CoA push in `ProvisioningService.pushRadiusProfile`, and the ChoiceBank failover path.
-Those are integration endpoints, not logic — the seams are in place and named.
+Modelled at the boundary (clearly marked in code): the RADIUS **NAS control plane** — the
+CoA / Disconnect-Message packets sent to the BNG on udp/3799 (RFC 5176) in
+`RadiusService.sendCoA` / `disconnect` — and the ChoiceBank treasury failover path. Those
+are network/integration endpoints, not logic — the seams are in place and named. I have not
+run FreeRADIUS in production; the SQL contract is built and tested, the packet I/O is stubbed.

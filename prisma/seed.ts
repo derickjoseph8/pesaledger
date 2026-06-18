@@ -52,7 +52,19 @@ async function main(): Promise<void> {
       currency: 'KES',
       cycleDays: 30,
       radiusProfile: 'home-20mbps',
+      rateLimit: '20M/20M',
     },
+  });
+
+  // ── Push the plan's attributes onto its FreeRADIUS group (radgroupreply) ──
+  // Every subscriber on 'home-20mbps' inherits these; a rate-limit change is one write here.
+  await prisma.radGroupReply.createMany({
+    data: [
+      { groupname: 'home-20mbps', attribute: 'Service-Type', op: ':=', value: 'Framed-User' },
+      { groupname: 'home-20mbps', attribute: 'Framed-Protocol', op: ':=', value: 'PPP' },
+      { groupname: 'home-20mbps', attribute: 'Mikrotik-Rate-Limit', op: ':=', value: '20M/20M' },
+      { groupname: 'home-20mbps', attribute: 'Acct-Interim-Interval', op: ':=', value: '300' },
+    ],
   });
 
   // ── 70/30 split: 70% to partner payable, 30% retained as platform revenue ──
@@ -72,6 +84,7 @@ async function main(): Promise<void> {
         accountNo: `FN-100${i}`,
         msisdn: `25471234567${i}`,
         radiusUser: `fn100${i}@fastnet`,
+        pppoePassword: `pppoe-secret-100${i}`, // encrypted-at-rest in production
         status: 'PENDING',
       },
     });
@@ -90,7 +103,7 @@ async function main(): Promise<void> {
     });
   }
 
-  console.log('Seed complete: 1 partner, 1 BNG, 1 plan, 2 subscribers, 70/30 split, 4 accounts.');
+  console.log('Seed complete: 1 partner, 1 BNG, 1 plan (RADIUS group synced), 2 subscribers, 70/30 split, 4 accounts.');
 }
 
 main()

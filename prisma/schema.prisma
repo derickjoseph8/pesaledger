@@ -57,7 +57,8 @@ model Plan {
   priceCents    Int
   currency      String  @default("KES")
   cycleDays     Int     @default(30)
-  radiusProfile String // FreeRADIUS group / rate-limit profile applied on activation
+  radiusProfile String // FreeRADIUS group name (radusergroup.groupname) applied on activation
+  rateLimit     String  @default("10M/10M") // Mikrotik-Rate-Limit value (rx/tx) pushed to the group
   active        Boolean @default(true)
   partner       Partner @relation(fields: [partnerId], references: [id])
 
@@ -83,7 +84,9 @@ model Subscriber {
   bngId         String
   accountNo     String           @unique
   msisdn        String // E.164, used as the SasaPay payer + payment correlation key
-  radiusUser    String           @unique
+  radiusUser    String           @unique // PPPoE username (radcheck/radusergroup.username)
+  pppoePassword String // PPPoE secret. Stored encrypted-at-rest in production; written to
+  //                       radcheck as Cleartext-Password (PAP/CHAP) on activation.
   status        SubscriberStatus @default(PENDING)
   createdAt     DateTime         @default(now())
 
@@ -298,4 +301,60 @@ model ProcessedWebhook {
 
   @@unique([provider, eventId])
   @@map("processed_webhooks")
+}
+
+// ─────────────────────────── Network provisioning (FreeRADIUS rlm_sql) ───────────────────────────
+//
+// These four tables are the canonical FreeRADIUS `rlm_sql` schema (table + column names
+// match the upstream postgres schema), so a real FreeRADIUS server can point rlm_sql at
+// this database and authenticate a PPPoE subscriber with no translation layer. The
+// completion handler (ProvisioningService) writes them on activation; the renewal/grace
+// path rewrites them on suspension. This is the billing↔network seam the JD calls out.
+//
+//   radcheck      — per-user AUTHORISE check items   (Cleartext-Password, Auth-Type)
+//   radusergroup  — user → plan group mapping
+//   radgroupreply — per-group reply items applied to every member (the plan's rate limit)
+//   radreply      — per-user reply items             (e.g. a static Framed-IP-Address)
+
+model RadCheck {
+  id        Int    @id @default(autoincrement())
+  username  String
+  attribute String
+  op        String @default(":=") @db.VarChar(2)
+  value     String
+
+  @@index([username])
+  @@map("radcheck")
+}
+
+model RadReply {
+  id        Int    @id @default(autoincrement())
+  username  String
+  attribute String
+  op        String @default("=") @db.VarChar(2)
+  value     String
+
+  @@index([username])
+  @@map("radreply")
+}
+
+model RadUserGroup {
+  id        Int    @id @default(autoincrement())
+  username  String
+  groupname String
+  priority  Int    @default(1)
+
+  @@index([username])
+  @@map("radusergroup")
+}
+
+model RadGroupReply {
+  id        Int    @id @default(autoincrement())
+  groupname String
+  attribute String
+  op        String @default("=") @db.VarChar(2)
+  value     String
+
+  @@index([groupname])
+  @@map("radgroupreply")
 }
